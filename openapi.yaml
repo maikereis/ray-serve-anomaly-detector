@@ -1,0 +1,657 @@
+openapi: 3.0.3
+info:
+  title: Ray Serve Anomaly Detection API
+  description: |
+    Production-ready anomaly detection service with MLflow integration, circuit breaker pattern, and comprehensive observability.
+
+    ## Features
+    - **MLflow Integration**: Loads models from MLflow Model Registry
+    - **Circuit Breaker**: Automatic fallback when MLflow is unavailable
+    - **Z-Score Fallback**: Simple statistical detector when models don't exist
+    - **Autoscaling**: Dynamic scaling based on request load
+    - **Metrics**: Prometheus-compatible metrics for monitoring
+
+    ## Model Sources
+    - `mlflow`: Model loaded from MLflow Registry
+    - `fallback`: Z-score statistical detector (used when MLflow unavailable or model not found)
+  version: 1.0.0
+  contact:
+    name: API Support
+  license:
+    name: Apache 2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+
+servers:
+  - url: http://localhost:8000
+    description: Local development server
+  - url: http://0.0.0.0:8000
+    description: Production server
+
+tags:
+  - name: Health
+    description: Health check and service status endpoints
+  - name: Metrics
+    description: Observability and metrics endpoints
+  - name: Predictions
+    description: Anomaly detection endpoints
+
+paths:
+  /:
+    get:
+      tags:
+        - Health
+      summary: API documentation
+      description: Returns API information and available endpoints
+      operationId: getApiInfo
+      responses:
+        '200':
+          description: API information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiInfo'
+        '405':
+          description: Method not allowed (only GET is supported)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /-/healthz:
+    get:
+      tags:
+        - Health
+      summary: Health check
+      description: Returns service health status including circuit breaker state
+      operationId: healthCheck
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '405':
+          description: Method not allowed (only GET is supported)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /health:
+    get:
+      tags:
+        - Health
+      summary: Health check (alias)
+      description: Alias for /-/healthz endpoint
+      operationId: healthCheckAlias
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /healthz:
+    get:
+      tags:
+        - Health
+      summary: Health check (alias)
+      description: Alias for /-/healthz endpoint
+      operationId: healthCheckAlias2
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /metrics:
+    get:
+      tags:
+        - Metrics
+      summary: Metrics information
+      description: Returns information about available Prometheus metrics
+      operationId: getMetricsInfo
+      responses:
+        '200':
+          description: Metrics information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetricsInfo'
+        '405':
+          description: Method not allowed (only GET is supported)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /-/metrics:
+    get:
+      tags:
+        - Metrics
+      summary: Metrics information (alias)
+      description: Alias for /metrics endpoint
+      operationId: getMetricsInfoAlias
+      responses:
+        '200':
+          description: Metrics information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetricsInfo'
+
+  /predict/{series_id}:
+    post:
+      tags:
+        - Predictions
+      summary: Single point prediction
+      description: Detects anomalies for a single data point in a time series
+      operationId: predictSingle
+      parameters:
+        - name: series_id
+          in: path
+          required: true
+          description: Time series identifier
+          schema:
+            type: string
+          example: "sensor_001"
+        - name: version
+          in: query
+          required: false
+          description: Model version to use (defaults to 'Production')
+          schema:
+            type: string
+            default: Production
+          example: "Production"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SinglePredictionRequest'
+            examples:
+              normal_value:
+                summary: Normal value
+                value:
+                  timestamp: "2025-12-12T10:00:00Z"
+                  value: 42.5
+              anomalous_value:
+                summary: Anomalous value
+                value:
+                  timestamp: "2025-12-12T10:05:00Z"
+                  value: 999.9
+      responses:
+        '200':
+          description: Prediction successful
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SinglePredictionResponse'
+              examples:
+                mlflow_model:
+                  summary: Prediction using MLflow model
+                  value:
+                    anomaly: false
+                    series_id: "sensor_001"
+                    model_version: "Production"
+                    model_source: "mlflow"
+                    timestamp: "2025-12-12T10:00:00Z"
+                    value: 42.5
+                    inference_latency_ms: 15.23
+                    processed_at: "2025-12-12T10:00:01.234Z"
+                fallback_model:
+                  summary: Prediction using fallback model
+                  value:
+                    anomaly: true
+                    series_id: "sensor_002"
+                    model_version: "fallback"
+                    model_source: "fallback"
+                    timestamp: "2025-12-12T10:00:00Z"
+                    value: 999.9
+                    inference_latency_ms: 2.15
+                    processed_at: "2025-12-12T10:00:01.234Z"
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                missing_fields:
+                  summary: Missing required fields
+                  value:
+                    error: "Missing required fields"
+                    required: ["series_id (in path)", "timestamp", "value"]
+                    received:
+                      series_id: "sensor_001"
+                      timestamp: null
+                      value: null
+                invalid_json:
+                  summary: Invalid JSON
+                  value:
+                    error: "Invalid JSON in request body"
+                    detail: "Expecting value: line 1 column 1 (char 0)"
+                    hint: "Ensure Content-Type: application/json and valid JSON body"
+        '405':
+          description: Method not allowed (only POST is supported)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /predict/{series_id}/batch:
+    post:
+      tags:
+        - Predictions
+      summary: Batch prediction
+      description: Detects anomalies for multiple data points in a time series
+      operationId: predictBatch
+      parameters:
+        - name: series_id
+          in: path
+          required: true
+          description: Time series identifier
+          schema:
+            type: string
+          example: "sensor_001"
+        - name: version
+          in: query
+          required: false
+          description: Model version to use (defaults to 'Production')
+          schema:
+            type: string
+            default: Production
+          example: "Production"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchPredictionRequest'
+            examples:
+              multiple_points:
+                summary: Multiple data points
+                value:
+                  data:
+                    - timestamp: "2025-12-12T10:00:00Z"
+                      value: 42.5
+                    - timestamp: "2025-12-12T10:01:00Z"
+                      value: 43.1
+                    - timestamp: "2025-12-12T10:02:00Z"
+                      value: 999.9
+                    - timestamp: "2025-12-12T10:03:00Z"
+                      value: 42.8
+      responses:
+        '200':
+          description: Batch prediction successful
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchPredictionResponse'
+              examples:
+                successful_batch:
+                  summary: Successful batch prediction
+                  value:
+                    series_id: "sensor_001"
+                    model_version: "Production"
+                    model_source: "mlflow"
+                    total_points: 4
+                    total_anomalies: 1
+                    total_latency_ms: 45.67
+                    results:
+                      - timestamp: "2025-12-12T10:00:00Z"
+                        value: 42.5
+                        anomaly: false
+                      - timestamp: "2025-12-12T10:01:00Z"
+                        value: 43.1
+                        anomaly: false
+                      - timestamp: "2025-12-12T10:02:00Z"
+                        value: 999.9
+                        anomaly: true
+                      - timestamp: "2025-12-12T10:03:00Z"
+                        value: 42.8
+                        anomaly: false
+                    processed_at: "2025-12-12T10:00:05.123Z"
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                missing_data:
+                  summary: Missing data field
+                  value:
+                    error: "Missing or invalid 'data' field"
+                    expected: "List of objects with 'timestamp' and 'value'"
+                invalid_series_id:
+                  summary: Missing series_id in path
+                  value:
+                    error: "series_id is required in path: /predict/{series_id}/batch"
+        '405':
+          description: Method not allowed (only POST is supported)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+components:
+  schemas:
+    ApiInfo:
+      type: object
+      properties:
+        service:
+          type: string
+          example: "Ray Serve Anomaly Detector"
+        version:
+          type: string
+          example: "1.0.0"
+        mlflow_available:
+          type: boolean
+          description: Whether MLflow is currently available
+          example: true
+        circuit_breaker_state:
+          type: string
+          enum: [closed, open, half_open]
+          description: Current state of the circuit breaker
+          example: "closed"
+        endpoints:
+          type: object
+          properties:
+            health:
+              type: string
+              example: "GET /-/healthz"
+            metrics:
+              type: string
+              example: "GET /metrics"
+            predict_single:
+              type: string
+              example: "POST /predict/{series_id}"
+            predict_batch:
+              type: string
+              example: "POST /predict/{series_id}/batch"
+        status:
+          type: string
+          example: "ready"
+      required:
+        - service
+        - version
+        - mlflow_available
+        - circuit_breaker_state
+        - endpoints
+        - status
+
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          example: "healthy"
+        mlflow_available:
+          type: boolean
+          description: Whether MLflow is currently available
+          example: true
+        circuit_breaker:
+          type: object
+          properties:
+            state:
+              type: string
+              enum: [closed, open, half_open]
+              description: Current circuit breaker state
+              example: "closed"
+            failure_count:
+              type: integer
+              description: Number of consecutive failures
+              example: 0
+          required:
+            - state
+            - failure_count
+        timestamp:
+          type: string
+          format: date-time
+          example: "2025-12-12T10:00:00.000Z"
+      required:
+        - status
+        - mlflow_available
+        - circuit_breaker
+        - timestamp
+
+    MetricsInfo:
+      type: object
+      properties:
+        info:
+          type: string
+          example: "Metrics are exported via Ray's metrics port"
+        hint:
+          type: string
+          example: "Access metrics at http://localhost:8080 (Ray metrics port)"
+        available_metrics:
+          type: array
+          items:
+            type: string
+          example:
+            - "anomaly_detector_requests_total"
+            - "anomaly_detector_inference_latency_ms (histogram with p50, p95, p99)"
+            - "anomaly_detector_anomalies_total"
+            - "anomaly_detector_circuit_breaker_state (0=closed, 1=open, 2=half_open)"
+            - "anomaly_detector_circuit_breaker_failures_total"
+      required:
+        - info
+        - hint
+        - available_metrics
+
+    SinglePredictionRequest:
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+          description: Timestamp of the data point
+          example: "2025-12-12T10:00:00Z"
+        value:
+          type: number
+          format: float
+          description: Value to check for anomaly
+          example: 42.5
+      required:
+        - timestamp
+        - value
+
+    SinglePredictionResponse:
+      type: object
+      properties:
+        anomaly:
+          type: boolean
+          description: Whether an anomaly was detected
+          example: false
+        series_id:
+          type: string
+          description: Time series identifier
+          example: "sensor_001"
+        model_version:
+          type: string
+          description: Model version used (or 'fallback')
+          example: "Production"
+        model_source:
+          type: string
+          enum: [mlflow, fallback]
+          description: Source of the model used for prediction
+          example: "mlflow"
+        timestamp:
+          type: string
+          format: date-time
+          description: Timestamp of the data point
+          example: "2025-12-12T10:00:00Z"
+        value:
+          type: number
+          format: float
+          description: Value that was checked
+          example: 42.5
+        inference_latency_ms:
+          type: number
+          format: float
+          description: Inference latency in milliseconds
+          example: 15.23
+        processed_at:
+          type: string
+          format: date-time
+          description: When the prediction was processed
+          example: "2025-12-12T10:00:01.234Z"
+      required:
+        - anomaly
+        - series_id
+        - model_version
+        - model_source
+        - timestamp
+        - value
+        - inference_latency_ms
+        - processed_at
+
+    BatchPredictionRequest:
+      type: object
+      properties:
+        data:
+          type: array
+          description: Array of data points to check for anomalies
+          items:
+            type: object
+            properties:
+              timestamp:
+                type: string
+                format: date-time
+                example: "2025-12-12T10:00:00Z"
+              value:
+                type: number
+                format: float
+                example: 42.5
+            required:
+              - timestamp
+              - value
+          minItems: 1
+      required:
+        - data
+
+    BatchPredictionResponse:
+      type: object
+      properties:
+        series_id:
+          type: string
+          description: Time series identifier
+          example: "sensor_001"
+        model_version:
+          type: string
+          description: Model version used (or 'fallback')
+          example: "Production"
+        model_source:
+          type: string
+          enum: [mlflow, fallback]
+          description: Source of the model used for prediction
+          example: "mlflow"
+        total_points:
+          type: integer
+          description: Total number of data points processed
+          example: 4
+        total_anomalies:
+          type: integer
+          description: Total number of anomalies detected
+          example: 1
+        total_latency_ms:
+          type: number
+          format: float
+          description: Total processing time in milliseconds
+          example: 45.67
+        results:
+          type: array
+          description: Results for each data point
+          items:
+            oneOf:
+              - type: object
+                properties:
+                  timestamp:
+                    type: string
+                    format: date-time
+                    example: "2025-12-12T10:00:00Z"
+                  value:
+                    type: number
+                    format: float
+                    example: 42.5
+                  anomaly:
+                    type: boolean
+                    example: false
+                required:
+                  - timestamp
+                  - value
+                  - anomaly
+              - type: object
+                properties:
+                  timestamp:
+                    type: string
+                    format: date-time
+                    nullable: true
+                  value:
+                    type: number
+                    format: float
+                    nullable: true
+                  error:
+                    type: string
+                    example: "Missing timestamp or value"
+                required:
+                  - error
+        processed_at:
+          type: string
+          format: date-time
+          description: When the batch was processed
+          example: "2025-12-12T10:00:05.123Z"
+      required:
+        - series_id
+        - model_version
+        - model_source
+        - total_points
+        - total_anomalies
+        - total_latency_ms
+        - results
+        - processed_at
+
+    Error:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Error message
+          example: "Missing required fields"
+        detail:
+          type: string
+          description: Detailed error information
+          example: "Timestamp and value are required"
+        hint:
+          type: string
+          description: Hint for resolving the error
+          example: "Ensure Content-Type: application/json and valid JSON body"
+        required:
+          type: array
+          description: List of required fields (for validation errors)
+          items:
+            type: string
+          example: ["series_id (in path)", "timestamp", "value"]
+        received:
+          type: object
+          description: Received values (for validation errors)
+          additionalProperties: true
+      required:
+        - error
