@@ -1,17 +1,19 @@
 """
 Ray Serve - Anomaly Detection API
-Production-ready deployment com MLflow integration e circuit breaker
+Production-ready deployment com MLflow integration, circuit breaker e métricas
 """
 
 import asyncio
 import logging
 import os
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
 import mlflow
 from ray import serve
+from ray.util.metrics import Counter, Gauge, Histogram
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -34,11 +36,11 @@ class MLflowModel(Protocol):
 class AnomalyDetectorLogic:
     """
     Lógica de detecção de anomalias (testável sem Ray Serve).
-    Implementa circuit breaker com recovery para MLflow.
+    Implementa circuit breaker com recovery para MLflow e métricas de observabilidade.
     """
 
     def __init__(self) -> None:
-        """Inicializa detector e cliente MLflow com circuit breaker"""
+        """Inicializa detector, cliente MLflow e métricas"""
         # Desabilitar retries do MLflow ANTES de qualquer operação
         os.environ["MLFLOW_HTTP_REQUEST_MAX_RETRIES"] = "0"
         os.environ["MLFLOW_HTTP_REQUEST_TIMEOUT"] = "2"
@@ -56,6 +58,9 @@ class AnomalyDetectorLogic:
             startup_delay=cb_config["startup_delay"],
             failure_threshold=cb_config["failure_threshold"],
         )
+
+        # Inicializar métricas customizadas
+        self._init_metrics()
 
         # Tenta conectar ao MLflow com retry
         mlflow_available = self.circuit_breaker.startup_with_retry(
@@ -76,8 +81,59 @@ class AnomalyDetectorLogic:
         logger.info(
             f"AnomalyDetector initialized - "
             f"MLflow: {config.mlflow_tracking_uri}, "
-            f"Autoscaling: {config.min_replicas}-{config.max_replicas} replicas"
+            f"Autoscaling: {config.min_replicas}-{config.max_replicas} replicas, "
+            f"Metrics enabled"
         )
+
+    def _init_metrics(self) -> None:
+        """Inicializa métricas customizadas do Ray"""
+        # Counter: Total de requisições por endpoint e status
+        self.request_counter = Counter(
+            "anomaly_detector_requests_total",
+            description="Total number of requests processed",
+            tag_keys=("endpoint", "status", "model_source"),
+        )
+
+        # Histogram: Latência de inferência em milissegundos
+        # Buckets otimizados para inferência: 1ms, 5ms, 10ms, 50ms, 100ms, 500ms, 1s, 5s
+        self.inference_latency = Histogram(
+            "inference_latency_ms",
+            description="Inference latency in milliseconds",
+            boundaries=[1, 5, 10, 50, 100, 500, 1000, 5000],
+            tag_keys=("series_id", "model_source", "endpoint"),
+        )
+
+        # Gauge: Número de anomalias detectadas (valor atual)
+        self.anomalies_detected = Counter(
+            "anomalies_detected_total",
+            description="Total number of anomalies detected",
+            tag_keys=("series_id", "model_source"),
+        )
+
+        # Gauge: Estado do circuit breaker (0=closed, 1=open, 2=half_open)
+        self.circuit_breaker_state = Gauge(
+            "circuit_breaker_state",
+            description="Circuit breaker state (0=closed, 1=open, 2=half_open)",
+            tag_keys=("service",),
+        )
+        self.circuit_breaker_state.set_default_tags({"service": "mlflow"})
+
+        # Counter: Falhas do circuit breaker
+        self.circuit_breaker_failures = Counter(
+            "circuit_breaker_failures_total",
+            description="Total number of circuit breaker failures",
+            tag_keys=("service",),
+        )
+        self.circuit_breaker_failures.set_default_tags({"service": "mlflow"})
+
+        logger.info("✅ Metrics initialized successfully")
+
+    def _update_circuit_breaker_metrics(self) -> None:
+        """Atualiza métricas do circuit breaker"""
+        # Mapear estado para valor numérico
+        state_map = {"closed": 0, "open": 1, "half_open": 2}
+        state_value = state_map.get(self.circuit_breaker.state.value, -1)
+        self.circuit_breaker_state.set(state_value)
 
     def _check_mlflow_health(self) -> bool:
         """
@@ -121,6 +177,7 @@ class AnomalyDetectorLogic:
                 f"Circuit breaker {self.circuit_breaker.state.value}: "
                 f"routing {series_id} to fallback"
             )
+            self._update_circuit_breaker_metrics()
             return self.fallback, "fallback"
 
         try:
@@ -131,6 +188,7 @@ class AnomalyDetectorLogic:
 
             # Sucesso - registra no circuit breaker
             self.circuit_breaker.record_success()
+            self._update_circuit_breaker_metrics()
             logger.info(f"✓ Loaded model {model_name}:{version} from MLflow")
             return model, "mlflow"
 
@@ -140,17 +198,22 @@ class AnomalyDetectorLogic:
                 logger.warning(f"⚠ Model {series_id} not found, using fallback")
                 # Registra sucesso porque MLflow respondeu corretamente
                 self.circuit_breaker.record_success()
+                self._update_circuit_breaker_metrics()
                 return self.fallback, "fallback"
 
             # Outra falha do MLflow - registra no circuit breaker
             logger.warning(f"⚠ MLflow error for {series_id}: {e}")
             self.circuit_breaker.record_failure()
+            self.circuit_breaker_failures.inc()
+            self._update_circuit_breaker_metrics()
             return self.fallback, "fallback"
 
         except Exception as e:
             # Falha de conexão ou erro inesperado
             logger.error(f"✗ Error loading model {series_id}: {e}")
             self.circuit_breaker.record_failure()
+            self.circuit_breaker_failures.inc()
+            self._update_circuit_breaker_metrics()
             return self.fallback, "fallback"
 
     async def __call__(self, request: Request) -> JSONResponse:
@@ -178,6 +241,26 @@ class AnomalyDetectorLogic:
             }
             return JSONResponse(health_status)
 
+        # Metrics endpoint (GET only)
+        if path in ["/metrics", "/-/metrics"]:
+            if method != "GET":
+                return JSONResponse(
+                    status_code=405, content={"error": "Method not allowed, use GET"}
+                )
+            return JSONResponse(
+                {
+                    "info": "Metrics are exported via Ray's metrics port",
+                    "hint": "Access metrics at http://localhost:8080 (Ray metrics port)",
+                    "available_metrics": [
+                        "anomaly_detector_requests_total",
+                        "inference_latency_ms (histogram with p50, p95, p99)",
+                        "anomalies_detected_total",
+                        "circuit_breaker_state",
+                        "circuit_breaker_failures_total",
+                    ],
+                }
+            )
+
         # Root endpoint - API documentation (GET only)
         if path == "/":
             if method == "GET":
@@ -189,6 +272,7 @@ class AnomalyDetectorLogic:
                         "circuit_breaker_state": self.circuit_breaker.state.value,
                         "endpoints": {
                             "health": "GET /-/healthz",
+                            "metrics": "GET /metrics",
                             "predict_single": "POST /predict/{series_id}",
                             "predict_batch": "POST /predict/{series_id}/batch",
                         },
@@ -220,15 +304,25 @@ class AnomalyDetectorLogic:
         return await self._predict_single(request)
 
     async def _predict_single(self, request: Request) -> JSONResponse:
-        """Predição individual."""
+        """Predição individual com métricas de latência."""
         path = request.url.path
         series_id = path.split("/")[-1]
+        endpoint = "predict_single"
+        model_source = "unknown"
+        status = "error"
 
         # Parse JSON with error handling
         try:
             body = await request.json()
         except Exception as e:
             logger.error(f"JSON parsing error: {e}", exc_info=True)
+            self.request_counter.inc(
+                tags={
+                    "endpoint": endpoint,
+                    "status": "parse_error",
+                    "model_source": "none",
+                }
+            )
             return JSONResponse(
                 status_code=400,
                 content={
@@ -243,6 +337,13 @@ class AnomalyDetectorLogic:
             value = body.get("value")
 
             if not all([series_id, timestamp is not None, value is not None]):
+                self.request_counter.inc(
+                    tags={
+                        "endpoint": endpoint,
+                        "status": "validation_error",
+                        "model_source": "none",
+                    }
+                )
                 return JSONResponse(
                     status_code=400,
                     content={
@@ -259,7 +360,10 @@ class AnomalyDetectorLogic:
             version = request.query_params.get("version", config.model_default_version)
 
             # Load model (circuit breaker aplicado aqui)
-            model, source = self.load_model(series_id, version)
+            model, model_source = self.load_model(series_id, version)
+
+            # Medir tempo de inferência
+            inference_start = time.time()
 
             if isinstance(model, ZScoreFallback):
                 anomaly = model.predict(float(value))
@@ -274,38 +378,84 @@ class AnomalyDetectorLogic:
                 )
                 model_version = version
 
+            # Calcular latência de inferência em ms
+            inference_latency_ms = (time.time() - inference_start) * 1000
+
+            # Registrar métricas
+            self.inference_latency.observe(
+                inference_latency_ms,
+                tags={
+                    "series_id": series_id,
+                    "model_source": model_source,
+                    "endpoint": endpoint,
+                },
+            )
+
+            if anomaly:
+                self.anomalies_detected.inc(
+                    tags={"series_id": series_id, "model_source": model_source}
+                )
+
+            status = "success"
+            self.request_counter.inc(
+                tags={
+                    "endpoint": endpoint,
+                    "status": status,
+                    "model_source": model_source,
+                }
+            )
+
             response_data = {
                 "anomaly": anomaly,
                 "series_id": series_id,
                 "model_version": model_version,
-                "model_source": source,
+                "model_source": model_source,
                 "timestamp": timestamp,
                 "value": value,
+                "inference_latency_ms": round(inference_latency_ms, 2),
                 "processed_at": datetime.now(UTC).isoformat(),
             }
 
             logger.info(
-                f"Prediction: series={series_id}, source={source}, anomaly={anomaly}"
+                f"Prediction: series={series_id}, source={model_source}, "
+                f"anomaly={anomaly}, latency={inference_latency_ms:.2f}ms"
             )
             return JSONResponse(response_data)
 
         except (ValueError, TypeError) as e:
             logger.error(f"Validation error: {e}")
+            self.request_counter.inc(
+                tags={
+                    "endpoint": endpoint,
+                    "status": "validation_error",
+                    "model_source": model_source,
+                }
+            )
             return JSONResponse(
                 status_code=400, content={"error": f"Invalid input: {str(e)}"}
             )
 
         except Exception as e:
             logger.error(f"Prediction error: {e}", exc_info=True)
+            self.request_counter.inc(
+                tags={
+                    "endpoint": endpoint,
+                    "status": "error",
+                    "model_source": model_source,
+                }
+            )
             return JSONResponse(
                 status_code=500,
                 content={"error": "Internal server error", "detail": str(e)},
             )
 
     async def _predict_batch(self, request: Request) -> JSONResponse:
-        """Predição em batch para múltiplos pontos."""
+        """Predição em batch para múltiplos pontos com métricas."""
+        start_time = time.time()
         path = request.url.path
         parts = [p for p in path.split("/") if p]
+        endpoint = "predict_batch"
+        model_source = "unknown"
 
         # Expected path: /predict/{series_id}/batch
         series_id = None
@@ -313,6 +463,13 @@ class AnomalyDetectorLogic:
             series_id = parts[1]
 
         if not series_id:
+            self.request_counter.inc(
+                tags={
+                    "endpoint": endpoint,
+                    "status": "validation_error",
+                    "model_source": "none",
+                }
+            )
             return JSONResponse(
                 status_code=400,
                 content={
@@ -325,6 +482,13 @@ class AnomalyDetectorLogic:
             body = await request.json()
         except Exception as e:
             logger.error(f"JSON parsing error: {e}", exc_info=True)
+            self.request_counter.inc(
+                tags={
+                    "endpoint": endpoint,
+                    "status": "parse_error",
+                    "model_source": "none",
+                }
+            )
             return JSONResponse(
                 status_code=400,
                 content={
@@ -338,6 +502,13 @@ class AnomalyDetectorLogic:
             data_points = body.get("data", [])
 
             if not data_points or not isinstance(data_points, list):
+                self.request_counter.inc(
+                    tags={
+                        "endpoint": endpoint,
+                        "status": "validation_error",
+                        "model_source": "none",
+                    }
+                )
                 return JSONResponse(
                     status_code=400,
                     content={
@@ -349,9 +520,11 @@ class AnomalyDetectorLogic:
             version = request.query_params.get("version", config.model_default_version)
 
             # Load model (circuit breaker aplicado aqui)
-            model, source = self.load_model(series_id, version)
+            model, model_source = self.load_model(series_id, version)
 
             results = []
+            total_anomalies = 0
+
             for point in data_points:
                 timestamp = point.get("timestamp")
                 value = point.get("value")
@@ -366,6 +539,9 @@ class AnomalyDetectorLogic:
                     )
                     continue
 
+                # Medir tempo de inferência individual
+                inference_start = time.time()
+
                 if isinstance(model, ZScoreFallback):
                     anomaly = model.predict(float(value))
                 else:
@@ -377,32 +553,82 @@ class AnomalyDetectorLogic:
                         else bool(prediction)
                     )
 
+                inference_latency_ms = (time.time() - inference_start) * 1000
+
+                # Registrar métrica de latência para cada ponto
+                self.inference_latency.observe(
+                    inference_latency_ms,
+                    tags={
+                        "series_id": series_id,
+                        "model_source": model_source,
+                        "endpoint": endpoint,
+                    },
+                )
+
+                if anomaly:
+                    total_anomalies += 1
+
                 results.append(
                     {"timestamp": timestamp, "value": value, "anomaly": anomaly}
                 )
 
+            # Registrar anomalias detectadas no batch
+            if total_anomalies > 0:
+                for _ in range(total_anomalies):
+                    self.anomalies_detected.inc(
+                        tags={"series_id": series_id, "model_source": model_source}
+                    )
+
+            self.request_counter.inc(
+                tags={
+                    "endpoint": endpoint,
+                    "status": "success",
+                    "model_source": model_source,
+                }
+            )
+
+            total_latency_ms = (time.time() - start_time) * 1000
+
             response_data = {
                 "series_id": series_id,
-                "model_version": version if source == "mlflow" else "fallback",
-                "model_source": source,
+                "model_version": version if model_source == "mlflow" else "fallback",
+                "model_source": model_source,
                 "total_points": len(data_points),
+                "total_anomalies": total_anomalies,
+                "total_latency_ms": round(total_latency_ms, 2),
                 "results": results,
                 "processed_at": datetime.now(UTC).isoformat(),
             }
 
             logger.info(
-                f"Batch prediction: series={series_id}, points={len(data_points)}, source={source}"
+                f"Batch prediction: series={series_id}, points={len(data_points)}, "
+                f"anomalies={total_anomalies}, source={model_source}, "
+                f"latency={total_latency_ms:.2f}ms"
             )
             return JSONResponse(response_data)
 
         except (ValueError, TypeError) as e:
             logger.error(f"Validation error: {e}")
+            self.request_counter.inc(
+                tags={
+                    "endpoint": endpoint,
+                    "status": "validation_error",
+                    "model_source": model_source,
+                }
+            )
             return JSONResponse(
                 status_code=400, content={"error": f"Invalid input: {str(e)}"}
             )
 
         except Exception as e:
             logger.error(f"Batch prediction error: {e}", exc_info=True)
+            self.request_counter.inc(
+                tags={
+                    "endpoint": endpoint,
+                    "status": "error",
+                    "model_source": model_source,
+                }
+            )
             return JSONResponse(
                 status_code=500,
                 content={"error": "Internal server error", "detail": str(e)},
