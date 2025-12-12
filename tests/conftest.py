@@ -24,9 +24,6 @@ def mock_mlflow_global():
 @pytest.fixture(autouse=True)
 def setup_test_env(tmp_path, monkeypatch):
     """Configura ambiente de teste isolado"""
-    # Don't override MLFLOW_TRACKING_URI or RAY_LOGGING_LEVEL
-    # to allow default config values to be tested
-
     original_cwd = Path.cwd()
     os.chdir(tmp_path)
 

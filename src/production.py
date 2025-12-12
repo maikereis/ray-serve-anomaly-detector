@@ -3,10 +3,11 @@ Ray Serve - Anomaly Detection API
 Production-ready deployment com MLflow integration e circuit breaker
 """
 
+import asyncio
 import logging
 import os
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 import mlflow
@@ -14,6 +15,7 @@ from ray import serve
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from .circuit_breaker import CircuitBreaker
 from .config import config
 from .fallback import ZScoreFallback
 
@@ -32,7 +34,7 @@ class MLflowModel(Protocol):
 class AnomalyDetectorLogic:
     """
     Lógica de detecção de anomalias (testável sem Ray Serve).
-    Implementa circuit breaker para MLflow.
+    Implementa circuit breaker com recovery para MLflow.
     """
 
     def __init__(self) -> None:
@@ -45,18 +47,30 @@ class AnomalyDetectorLogic:
         self.client = mlflow.MlflowClient()
         self.fallback = ZScoreFallback(threshold=config.zscore_threshold)
 
-        # Circuit breaker: verifica disponibilidade do MLflow na inicialização
-        self.mlflow_available = self._check_mlflow_availability()
+        # Circuit breaker com recovery
+        cb_config = config.get_circuit_breaker_config()
+        self.circuit_breaker = CircuitBreaker(
+            name="mlflow",
+            retry_interval=cb_config["retry_interval"],
+            startup_retries=cb_config["startup_retries"],
+            startup_delay=cb_config["startup_delay"],
+            failure_threshold=cb_config["failure_threshold"],
+        )
 
-        if self.mlflow_available:
+        # Tenta conectar ao MLflow com retry
+        mlflow_available = self.circuit_breaker.startup_with_retry(
+            self._check_mlflow_health
+        )
+
+        if mlflow_available:
             logger.info(
                 f"✅ MLflow available at {config.mlflow_tracking_uri} - "
                 f"Models will be loaded from registry"
             )
         else:
             logger.warning(
-                f"⚠️ Circuit breaker OPEN: MLflow unavailable at {config.mlflow_tracking_uri}"
-                f"All requests will use fallback detector"
+                f"⚠️ MLflow unavailable at {config.mlflow_tracking_uri} - "
+                f"Circuit breaker OPEN, will retry every {cb_config['retry_interval']}s"
             )
 
         logger.info(
@@ -65,53 +79,78 @@ class AnomalyDetectorLogic:
             f"Autoscaling: {config.min_replicas}-{config.max_replicas} replicas"
         )
 
-    def _check_mlflow_availability(self) -> bool:
+    def _check_mlflow_health(self) -> bool:
         """
-        Verifica se o MLflow está disponível (circuit breaker check).
-        Timeout agressivo para falhar rápido SEM RETRIES.
+        Verifica se o MLflow está disponível.
 
         Returns:
-            True se MLflow está disponível, False caso contrário
+            True se MLflow está respondendo, False caso contrário
         """
         try:
-            # Tentar operação simples com timeout já configurado
             self.client.search_registered_models(max_results=1)
             return True
         except Exception as e:
-            logger.warning(f"MLflow health check failed: {e}")
+            logger.debug(f"MLflow health check failed: {e}")
             return False
+
+    @property
+    def mlflow_available(self) -> bool:
+        """Compatibilidade: retorna se MLflow está disponível"""
+        return self.circuit_breaker.is_available
+
+    async def start_background_tasks(self) -> None:
+        """Inicia tasks de background (recovery do circuit breaker)"""
+        await self.circuit_breaker.start_background_recovery()
+
+    async def stop_background_tasks(self) -> None:
+        """Para tasks de background"""
+        await self.circuit_breaker.stop_background_recovery()
 
     def load_model(
         self, series_id: str, version: str | None = None
     ) -> tuple[MLflowModel | ZScoreFallback, str]:
         """
         Carrega modelo do MLflow Registry ou usa fallback.
-        Circuit breaker: se MLflow não estava disponível na inicialização,
-        retorna fallback imediatamente sem tentar conectar.
+        Circuit breaker gerencia disponibilidade e recovery.
         """
-        # Circuit breaker: se MLflow está indisponível, usa fallback imediatamente
-        if not self.mlflow_available:
-            logger.debug(f"Circuit breaker OPEN: routing {series_id} to fallback")
-            return self.fallback, "fallback"
-
         version = version or config.model_default_version
+
+        # Circuit breaker verifica se deve tentar
+        if not self.circuit_breaker.should_attempt():
+            logger.debug(
+                f"Circuit breaker {self.circuit_breaker.state.value}: "
+                f"routing {series_id} to fallback"
+            )
+            return self.fallback, "fallback"
 
         try:
             model_name = f"{config.model_prefix}{series_id}"
             model_uri = f"models:/{model_name}/{version}"
 
             model = mlflow.pyfunc.load_model(model_uri)
+
+            # Sucesso - registra no circuit breaker
+            self.circuit_breaker.record_success()
             logger.info(f"✓ Loaded model {model_name}:{version} from MLflow")
             return model, "mlflow"
 
         except mlflow.exceptions.MlflowException as e:
-            logger.warning(f"⚠ Model {series_id} not found, using fallback. Error: {e}")
+            # Modelo não encontrado - NÃO é falha do MLflow
+            if "RESOURCE_DOES_NOT_EXIST" in str(e) or "not found" in str(e).lower():
+                logger.warning(f"⚠ Model {series_id} not found, using fallback")
+                # Registra sucesso porque MLflow respondeu corretamente
+                self.circuit_breaker.record_success()
+                return self.fallback, "fallback"
+
+            # Outra falha do MLflow - registra no circuit breaker
+            logger.warning(f"⚠ MLflow error for {series_id}: {e}")
+            self.circuit_breaker.record_failure()
             return self.fallback, "fallback"
 
         except Exception as e:
-            logger.error(
-                f"✗ Unexpected error loading model {series_id}: {e}", exc_info=True
-            )
+            # Falha de conexão ou erro inesperado
+            logger.error(f"✗ Error loading model {series_id}: {e}")
+            self.circuit_breaker.record_failure()
             return self.fallback, "fallback"
 
     async def __call__(self, request: Request) -> JSONResponse:
@@ -126,11 +165,16 @@ class AnomalyDetectorLogic:
                     status_code=405, content={"error": "Method not allowed, use GET"}
                 )
 
-            # Incluir status do circuit breaker no health check
+            # Incluir status detalhado do circuit breaker
+            cb_status = self.circuit_breaker.get_status()
             health_status = {
                 "status": "healthy",
-                "mlflow_available": self.mlflow_available,
-                "timestamp": datetime.utcnow().isoformat(),
+                "mlflow_available": self.circuit_breaker.is_available,
+                "circuit_breaker": {
+                    "state": cb_status["state"],
+                    "failure_count": cb_status["failure_count"],
+                },
+                "timestamp": datetime.now(UTC).isoformat(),
             }
             return JSONResponse(health_status)
 
@@ -141,7 +185,8 @@ class AnomalyDetectorLogic:
                     {
                         "service": "Ray Serve Anomaly Detector",
                         "version": "1.0.0",
-                        "mlflow_available": self.mlflow_available,
+                        "mlflow_available": self.circuit_breaker.is_available,
+                        "circuit_breaker_state": self.circuit_breaker.state.value,
                         "endpoints": {
                             "health": "GET /-/healthz",
                             "predict_single": "POST /predict/{series_id}",
@@ -236,7 +281,7 @@ class AnomalyDetectorLogic:
                 "model_source": source,
                 "timestamp": timestamp,
                 "value": value,
-                "processed_at": datetime.utcnow().isoformat(),
+                "processed_at": datetime.now(UTC).isoformat(),
             }
 
             logger.info(
@@ -342,7 +387,7 @@ class AnomalyDetectorLogic:
                 "model_source": source,
                 "total_points": len(data_points),
                 "results": results,
-                "processed_at": datetime.utcnow().isoformat(),
+                "processed_at": datetime.now(UTC).isoformat(),
             }
 
             logger.info(
@@ -371,7 +416,14 @@ class AnomalyDetectorLogic:
 class AnomalyDetector(AnomalyDetectorLogic):
     """Ray Serve deployment wrapper"""
 
-    pass
+    def __init__(self) -> None:
+        super().__init__()
+        # Inicia background recovery no event loop do Ray
+        asyncio.create_task(self.start_background_tasks())
+
+    async def __del__(self) -> None:
+        """Cleanup ao destruir"""
+        await self.stop_background_tasks()
 
 
 # Entrypoint para Ray Serve

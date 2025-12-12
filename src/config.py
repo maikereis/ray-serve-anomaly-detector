@@ -39,6 +39,14 @@ class Config(BaseSettings):
     max_replicas: int = 10
     target_ongoing_requests: int = 5
 
+    # Circuit Breaker
+    circuit_breaker_retry_interval: float = (
+        30.0  # segundos entre tentativas quando OPEN
+    )
+    circuit_breaker_startup_retries: int = 5  # tentativas no startup
+    circuit_breaker_startup_delay: float = 2.0  # delay inicial (backoff exponencial)
+    circuit_breaker_failure_threshold: int = 3  # falhas consecutivas para abrir
+
     def get_autoscaling_config(self) -> dict[str, Any]:
         """Retorna configuração de autoscaling"""
         return {
@@ -52,6 +60,15 @@ class Config(BaseSettings):
         return {
             "host": self.ray_serve_host,
             "port": self.ray_serve_port,
+        }
+
+    def get_circuit_breaker_config(self) -> dict[str, Any]:
+        """Retorna configuração do circuit breaker"""
+        return {
+            "retry_interval": self.circuit_breaker_retry_interval,
+            "startup_retries": self.circuit_breaker_startup_retries,
+            "startup_delay": self.circuit_breaker_startup_delay,
+            "failure_threshold": self.circuit_breaker_failure_threshold,
         }
 
 

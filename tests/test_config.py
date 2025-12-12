@@ -22,6 +22,38 @@ class TestConfig:
         assert config.max_replicas == 10
         assert config.target_ongoing_requests == 5
 
+    def test_circuit_breaker_defaults(self):
+        """Test circuit breaker default values"""
+        config = Config()
+        assert config.circuit_breaker_retry_interval == 30.0
+        assert config.circuit_breaker_startup_retries == 5
+        assert config.circuit_breaker_startup_delay == 2.0
+        assert config.circuit_breaker_failure_threshold == 3
+
+    def test_circuit_breaker_env_override(self, monkeypatch):
+        """Test circuit breaker environment variable override"""
+        monkeypatch.setenv("CIRCUIT_BREAKER_RETRY_INTERVAL", "60.0")
+        monkeypatch.setenv("CIRCUIT_BREAKER_STARTUP_RETRIES", "10")
+        monkeypatch.setenv("CIRCUIT_BREAKER_STARTUP_DELAY", "5.0")
+        monkeypatch.setenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD", "5")
+
+        config = Config()
+        assert config.circuit_breaker_retry_interval == 60.0
+        assert config.circuit_breaker_startup_retries == 10
+        assert config.circuit_breaker_startup_delay == 5.0
+        assert config.circuit_breaker_failure_threshold == 5
+
+    def test_get_circuit_breaker_config(self):
+        """Test circuit breaker config method"""
+        config = Config()
+        cb_config = config.get_circuit_breaker_config()
+
+        assert isinstance(cb_config, dict)
+        assert cb_config["retry_interval"] == 30.0
+        assert cb_config["startup_retries"] == 5
+        assert cb_config["startup_delay"] == 2.0
+        assert cb_config["failure_threshold"] == 3
+
     def test_env_override(self, monkeypatch):
         """Test environment variable override"""
         monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://custom:5000")
