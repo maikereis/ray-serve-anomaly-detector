@@ -62,6 +62,10 @@ class AnomalyDetectorLogic:
         # Inicializar métricas customizadas
         self._init_metrics()
 
+        # Task de atualização periódica de métricas
+        self._metrics_task: asyncio.Task[None] | None = None
+        self._stop_metrics = False
+
         # Tenta conectar ao MLflow com retry
         mlflow_available = self.circuit_breaker.startup_with_retry(
             self._check_mlflow_health
@@ -78,6 +82,9 @@ class AnomalyDetectorLogic:
                 f"Circuit breaker OPEN, will retry every {cb_config['retry_interval']}s"
             )
 
+        # Atualização inicial das métricas
+        self._update_circuit_breaker_metrics()
+
         logger.info(
             f"AnomalyDetector initialized - "
             f"MLflow: {config.mlflow_tracking_uri}, "
@@ -91,7 +98,7 @@ class AnomalyDetectorLogic:
         self.request_counter = Counter(
             "anomaly_detector_requests_total",
             description="Total number of requests processed",
-            tag_keys=("endpoint", "status", "model_source"),
+            tag_keys=("endpoint", "status", "model_source"),  # type: ignore[arg-type]
         )
 
         # Histogram: Latência de inferência em milissegundos
@@ -99,14 +106,14 @@ class AnomalyDetectorLogic:
             "anomaly_detector_inference_latency_ms",
             description="Inference latency in milliseconds",
             boundaries=[1, 5, 10, 50, 100, 500, 1000, 5000],
-            tag_keys=("series_id", "model_source", "endpoint"),
+            tag_keys=("series_id", "model_source", "endpoint"),  # type: ignore[arg-type]
         )
 
         # Counter: Anomalias detectadas
         self.anomalies_detected = Counter(
             "anomaly_detector_anomalies_total",
             description="Total number of anomalies detected",
-            tag_keys=("series_id", "model_source"),
+            tag_keys=("series_id", "model_source"),  # type: ignore[arg-type]
         )
 
         # Gauge: Estado do circuit breaker
@@ -136,6 +143,33 @@ class AnomalyDetectorLogic:
         state_value = state_map.get(self.circuit_breaker.state.value, -1)
         self.circuit_breaker_state.set(state_value, tags={"service": "mlflow"})
 
+        logger.debug(
+            f"Circuit breaker metrics updated: state={self.circuit_breaker.state.value} "
+            f"(value={state_value})"
+        )
+
+    async def _metrics_update_loop(self) -> None:
+        """
+        Loop de atualização periódica de métricas.
+        Garante que o Gauge do circuit breaker seja sempre reportado ao Prometheus.
+        """
+        logger.info("Starting metrics update loop (interval: 5s)")
+
+        while not self._stop_metrics:
+            try:
+                # Atualiza métricas do circuit breaker
+                self._update_circuit_breaker_metrics()
+
+                # Aguarda 5 segundos antes da próxima atualização
+                await asyncio.sleep(5)
+
+            except asyncio.CancelledError:
+                logger.info("Metrics update loop cancelled")
+                break
+            except Exception as e:
+                logger.error(f"Error in metrics update loop: {e}", exc_info=True)
+                await asyncio.sleep(5)  # Continue mesmo com erro
+
     def _check_mlflow_health(self) -> bool:
         """
         Verifica se o MLflow está disponível.
@@ -156,12 +190,32 @@ class AnomalyDetectorLogic:
         return self.circuit_breaker.is_available
 
     async def start_background_tasks(self) -> None:
-        """Inicia tasks de background (recovery do circuit breaker)"""
+        """Inicia tasks de background (recovery do circuit breaker + atualização de métricas)"""
+        # Inicia recovery do circuit breaker
         await self.circuit_breaker.start_background_recovery()
+
+        # Inicia loop de atualização de métricas
+        self._stop_metrics = False
+        self._metrics_task = asyncio.create_task(self._metrics_update_loop())
+        logger.info(
+            "Background tasks started: circuit breaker recovery + metrics update"
+        )
 
     async def stop_background_tasks(self) -> None:
         """Para tasks de background"""
+        # Para recovery do circuit breaker
         await self.circuit_breaker.stop_background_recovery()
+
+        # Para loop de métricas
+        self._stop_metrics = True
+        if self._metrics_task:
+            self._metrics_task.cancel()
+            try:
+                await self._metrics_task
+            except asyncio.CancelledError:
+                pass
+
+        logger.info("Background tasks stopped")
 
     def load_model(
         self, series_id: str, version: str | None = None
@@ -213,7 +267,7 @@ class AnomalyDetectorLogic:
             # Falha de conexão ou erro inesperado
             logger.error(f"✗ Error loading model {series_id}: {e}")
             self.circuit_breaker.record_failure()
-            self.circuit_breaker_failures.inc()
+            self.circuit_breaker_failures.inc(tags={"service": "mlflow"})
             self._update_circuit_breaker_metrics()
             return self.fallback, "fallback"
 
@@ -254,10 +308,10 @@ class AnomalyDetectorLogic:
                     "hint": "Access metrics at http://localhost:8080 (Ray metrics port)",
                     "available_metrics": [
                         "anomaly_detector_requests_total",
-                        "inference_latency_ms (histogram with p50, p95, p99)",
-                        "anomalies_detected_total",
-                        "circuit_breaker_state",
-                        "circuit_breaker_failures_total",
+                        "anomaly_detector_inference_latency_ms (histogram with p50, p95, p99)",
+                        "anomaly_detector_anomalies_total",
+                        "anomaly_detector_circuit_breaker_state (0=closed, 1=open, 2=half_open)",
+                        "anomaly_detector_circuit_breaker_failures_total",
                     ],
                 }
             )
