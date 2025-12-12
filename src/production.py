@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 import mlflow
 from ray import serve
-from ray.util.metrics import Counter, Gauge, Histogram
+from ray.serve.metrics import Counter, Gauge, Histogram
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -86,7 +86,7 @@ class AnomalyDetectorLogic:
         )
 
     def _init_metrics(self) -> None:
-        """Inicializa métricas customizadas do Ray"""
+        """Inicializa métricas customizadas do Ray Serve"""
         # Counter: Total de requisições por endpoint e status
         self.request_counter = Counter(
             "anomaly_detector_requests_total",
@@ -95,45 +95,46 @@ class AnomalyDetectorLogic:
         )
 
         # Histogram: Latência de inferência em milissegundos
-        # Buckets otimizados para inferência: 1ms, 5ms, 10ms, 50ms, 100ms, 500ms, 1s, 5s
         self.inference_latency = Histogram(
-            "inference_latency_ms",
+            "anomaly_detector_inference_latency_ms",
             description="Inference latency in milliseconds",
             boundaries=[1, 5, 10, 50, 100, 500, 1000, 5000],
             tag_keys=("series_id", "model_source", "endpoint"),
         )
 
-        # Gauge: Número de anomalias detectadas (valor atual)
+        # Counter: Anomalias detectadas
         self.anomalies_detected = Counter(
-            "anomalies_detected_total",
+            "anomaly_detector_anomalies_total",
             description="Total number of anomalies detected",
             tag_keys=("series_id", "model_source"),
         )
 
-        # Gauge: Estado do circuit breaker (0=closed, 1=open, 2=half_open)
+        # Gauge: Estado do circuit breaker
         self.circuit_breaker_state = Gauge(
-            "circuit_breaker_state",
+            "anomaly_detector_circuit_breaker_state",
             description="Circuit breaker state (0=closed, 1=open, 2=half_open)",
             tag_keys=("service",),
         )
-        self.circuit_breaker_state.set_default_tags({"service": "mlflow"})
 
         # Counter: Falhas do circuit breaker
         self.circuit_breaker_failures = Counter(
-            "circuit_breaker_failures_total",
+            "anomaly_detector_circuit_breaker_failures_total",
             description="Total number of circuit breaker failures",
             tag_keys=("service",),
         )
-        self.circuit_breaker_failures.set_default_tags({"service": "mlflow"})
 
-        logger.info("✅ Metrics initialized successfully")
+        logger.info("✅ Metrics initialized and registered successfully")
+        logger.info(f"   - request_counter: {self.request_counter}")
+        logger.info(f"   - inference_latency: {self.inference_latency}")
+        logger.info(f"   - anomalies_detected: {self.anomalies_detected}")
+        logger.info(f"   - circuit_breaker_state: {self.circuit_breaker_state}")
+        logger.info(f"   - circuit_breaker_failures: {self.circuit_breaker_failures}")
 
     def _update_circuit_breaker_metrics(self) -> None:
         """Atualiza métricas do circuit breaker"""
-        # Mapear estado para valor numérico
         state_map = {"closed": 0, "open": 1, "half_open": 2}
         state_value = state_map.get(self.circuit_breaker.state.value, -1)
-        self.circuit_breaker_state.set(state_value)
+        self.circuit_breaker_state.set(state_value, tags={"service": "mlflow"})
 
     def _check_mlflow_health(self) -> bool:
         """
@@ -204,7 +205,7 @@ class AnomalyDetectorLogic:
             # Outra falha do MLflow - registra no circuit breaker
             logger.warning(f"⚠ MLflow error for {series_id}: {e}")
             self.circuit_breaker.record_failure()
-            self.circuit_breaker_failures.inc()
+            self.circuit_breaker_failures.inc(tags={"service": "mlflow"})
             self._update_circuit_breaker_metrics()
             return self.fallback, "fallback"
 
