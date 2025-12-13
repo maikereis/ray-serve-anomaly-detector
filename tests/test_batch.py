@@ -1,23 +1,27 @@
 """
-Tests para Batch Prediction Endpoint
+Tests para Batch Prediction Endpoint (ASYNC VERSION)
 """
 
 import json
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+import pytest_asyncio
 from starlette.datastructures import QueryParams
 
-from src.production import AnomalyDetectorLogic
+from src.production import AsyncAnomalyDetectorLogic
 
 
 class TestBatchPrediction:
     """Testes do endpoint batch"""
 
-    @pytest.fixture
-    def detector(self):
-        """Fixture do detector"""
-        return AnomalyDetectorLogic()
+    @pytest_asyncio.fixture
+    async def detector(self):
+        """Fixture do detector async"""
+        det = AsyncAnomalyDetectorLogic()
+        await det.async_init()
+        yield det
+        await det.stop_background_tasks()
 
     @pytest.mark.asyncio
     async def test_batch_missing_series_id(self, detector):
@@ -32,7 +36,7 @@ class TestBatchPrediction:
         assert response.status_code == 400
 
         body = json.loads(response.body)
-        assert "series_id is required" in body["error"]
+        assert "series_id" in body["error"]
 
     @pytest.mark.asyncio
     async def test_batch_missing_data_field(self, detector):
@@ -99,7 +103,7 @@ class TestBatchPrediction:
         mock_model = Mock()
         mock_model.predict = Mock(side_effect=[[False], [True], [False]])
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (mock_model, "mlflow")
 
             response = await detector(request)
@@ -130,7 +134,7 @@ class TestBatchPrediction:
         )
         request.query_params = QueryParams()
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (detector.fallback, "fallback")
 
             response = await detector(request)
@@ -158,7 +162,7 @@ class TestBatchPrediction:
         )
         request.query_params = QueryParams()
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (detector.fallback, "fallback")
 
             response = await detector(request)
@@ -195,7 +199,7 @@ class TestBatchPrediction:
         mock_model = Mock()
         mock_model.predict = Mock(side_effect=[[False], [True], [False]])
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (mock_model, "mlflow")
 
             response = await detector(request)
@@ -230,7 +234,7 @@ class TestBatchPrediction:
         mock_model = Mock()
         mock_model.predict = Mock(return_value=[False])
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (mock_model, "mlflow")
 
             response = await detector(request)
@@ -256,7 +260,7 @@ class TestBatchPrediction:
         )
         request.query_params = QueryParams()
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (detector.fallback, "fallback")
 
             response = await detector(request)

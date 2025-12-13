@@ -1,5 +1,5 @@
 """
-Configurações do Ray Serve Application
+RayServe Application Settings
 """
 
 from typing import Any
@@ -8,7 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Config(BaseSettings):
-    """Configurações centralizadas com validação Pydantic"""
+    """Centralized settings with Pydantic validation"""
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -35,24 +35,22 @@ class Config(BaseSettings):
     zscore_threshold: float = 3.0
 
     # Autoscaling
-    min_replicas: int = 2  # Começa com 2 replicas
+    min_replicas: int = 2  # It starts with 2 replicas.
     max_replicas: int = 10
-    target_ongoing_requests: int = 10  # Scale quando > 10 req/replica
+    target_ongoing_requests: int = 10  # Scale when > 10 req/replica
 
     # Circuit Breaker
-    circuit_breaker_retry_interval: float = (
-        30.0  # segundos entre tentativas quando OPEN
-    )
-    circuit_breaker_startup_retries: int = 5  # tentativas no startup
-    circuit_breaker_startup_delay: float = 2.0  # delay inicial (backoff exponencial)
-    circuit_breaker_failure_threshold: int = 3  # falhas consecutivas para abrir
+    circuit_breaker_retry_interval: float = 30.0  # Seconds between attempts when OPEN
+    circuit_breaker_startup_retries: int = 5  # Attempts at startup
+    circuit_breaker_startup_delay: float = 2.0  # Initial delay (exponential backoff)
+    circuit_breaker_failure_threshold: int = 3  # Consecutive failures to open
 
-    # Model Cache - NOVO
-    model_cache_size: int = 10  # Número de modelos em cache
-    model_cache_ttl: float = 3600.0  # TTL em segundos (1 hora)
+    # Model Cache
+    model_cache_size: int = 10  # Number of cached models
+    model_cache_ttl: float = 3600.0  # TTL in seconds (1 hour)
 
     def get_autoscaling_config(self) -> dict[str, Any]:
-        """Retorna configuração de autoscaling"""
+        """Returns autoscaling configuration."""
         return {
             "min_replicas": self.min_replicas,
             "max_replicas": self.max_replicas,
@@ -60,14 +58,14 @@ class Config(BaseSettings):
         }
 
     def get_ray_serve_config(self) -> dict[str, Any]:
-        """Retorna configuração do Ray Serve"""
+        """Returns RayServe configuration."""
         return {
             "host": self.ray_serve_host,
             "port": self.ray_serve_port,
         }
 
     def get_circuit_breaker_config(self) -> dict[str, Any]:
-        """Retorna configuração do circuit breaker"""
+        """Returns the circuit breaker configuration."""
         return {
             "retry_interval": self.circuit_breaker_retry_interval,
             "startup_retries": self.circuit_breaker_startup_retries,
@@ -76,7 +74,7 @@ class Config(BaseSettings):
         }
 
     def get_cache_config(self) -> dict[str, Any]:
-        """Retorna configuração do cache de modelos"""
+        """Returns the model cache configuration."""
         return {
             "max_size": self.model_cache_size,
             "ttl_seconds": self.model_cache_ttl,

@@ -6,17 +6,21 @@ import json
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+import pytest_asyncio
 from starlette.datastructures import QueryParams
 
-from src.production import AnomalyDetectorLogic
+from src.production import AsyncAnomalyDetectorLogic
 
 
 class TestHTTPMethodValidation:
     """Testes de validação de métodos HTTP"""
 
-    @pytest.fixture
-    def detector(self):
-        return AnomalyDetectorLogic()
+    @pytest_asyncio.fixture
+    async def detector(self):
+        det = AsyncAnomalyDetectorLogic()
+        await det.async_init()
+        yield det
+        await det.stop_background_tasks()
 
     @pytest.mark.asyncio
     async def test_health_check_get_success(self, detector):
@@ -52,7 +56,7 @@ class TestHTTPMethodValidation:
         response = await detector(request)
         assert response.status_code == 200
         body = json.loads(response.body)
-        assert body["service"] == "Ray Serve Anomaly Detector"
+        assert body["service"] == "Async Ray Serve Anomaly Detector"
         assert "endpoints" in body
         assert body["status"] == "ready"
 
@@ -90,7 +94,7 @@ class TestHTTPMethodValidation:
         )
         request.query_params = QueryParams()
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (detector.fallback, "fallback")
             response = await detector(request)
             assert response.status_code == 200
@@ -118,7 +122,7 @@ class TestHTTPMethodValidation:
         )
         request.query_params = QueryParams()
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (detector.fallback, "fallback")
             response = await detector(request)
             assert response.status_code == 200

@@ -9,12 +9,15 @@ logger = logging.getLogger(__name__)
 
 class ZScoreFallback:
     """
-    Detector Z-score simples para quando modelo não existe no MLflow.
+    Simple Z-score detector for when a model does not exist in MLflow.
 
-    Em produção, as estatísticas devem vir de:
+    In production, statistics should come from:
+
     - Cache (Redis)
+
     - Database (PostgreSQL)
-    - Sistema de feature store
+
+    - Feature store system
     """
 
     def __init__(self, threshold: float = 3.0):
@@ -24,32 +27,35 @@ class ZScoreFallback:
         """
         self.threshold = threshold
 
-        # TODO: Em produção, buscar de cache/DB
-        # Exemplo: self.stats = redis_client.hgetall(f"stats:{series_id}")
+        # TODO: In production, retrieve from cache/DB
+        # Example: self.stats = redis_client.hgetall(f"stats:{series_id}")
         self.stats = {"mean": 0.0, "std": 1.0}
         logger.info(f"ZScoreFallback initialized with threshold={threshold}")
 
     def update_stats(self, stats: dict[str, float]) -> None:
         """
-        Atualiza estatísticas do detector.
+        Update detector statistics.
 
         Args:
-            stats: Dict com 'mean' e 'std'
+
+            stats: Dict with 'mean' and 'std'
         """
         self.stats.update(stats)
         logger.debug(f"Stats updated: {self.stats}")
 
     def predict(self, value: float) -> bool:
         """
-        Detecta se valor é anomalia usando Z-score.
+        Detects if a value is an anomaly using a Z-score.
 
         Args:
-            value: Valor a ser analisado
+
+            value: Value to be analyzed
 
         Returns:
-            True se anomalia detectada, False caso contrário
+
+            True if anomaly detected, False otherwise
         """
-        # Proteção contra divisão por zero
+        # Protection against division by zero
         if self.stats["std"] == 0:
             logger.warning("Standard deviation is zero, cannot compute Z-score")
             return False
@@ -64,5 +70,5 @@ class ZScoreFallback:
         return is_anomaly
 
     def get_stats(self) -> dict[str, float]:
-        """Retorna estatísticas atuais"""
+        """Returns current statistics."""
         return self.stats.copy()

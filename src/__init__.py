@@ -1,17 +1,21 @@
 """
-Ray Serve Anomaly Detection System
+Ray Serve Anomaly Detection System - ASYNC Version
 """
 
+from .async_cache import AsyncModelCache
+from .async_circuit_breaker import AsyncCircuitBreaker
 from .config import Config, config
 from .fallback import ZScoreFallback
-from .production import AnomalyDetector, AnomalyDetectorLogic
+from .production import AsyncAnomalyDetector, AsyncAnomalyDetectorLogic
 
-__version__ = "1.0.0"
+__version__ = "2.0.0-async"
 
 __all__ = [
     "Config",
     "config",
     "ZScoreFallback",
-    "AnomalyDetector",
-    "AnomalyDetectorLogic",
+    "AsyncAnomalyDetector",
+    "AsyncAnomalyDetectorLogic",
+    "AsyncModelCache",
+    "AsyncCircuitBreaker",
 ]

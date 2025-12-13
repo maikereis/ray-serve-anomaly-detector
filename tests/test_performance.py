@@ -7,16 +7,20 @@ import json
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+import pytest_asyncio
 
-from src.production import AnomalyDetectorLogic
+from src.production import AsyncAnomalyDetectorLogic
 
 
 class TestPerformance:
     """Performance tests"""
 
-    @pytest.fixture
-    def detector(self):
-        return AnomalyDetectorLogic()
+    @pytest_asyncio.fixture
+    async def detector(self):
+        det = AsyncAnomalyDetectorLogic()
+        await det.async_init()
+        yield det
+        await det.stop_background_tasks()
 
     @pytest.mark.asyncio
     async def test_concurrent_predictions(self, detector):
@@ -24,7 +28,7 @@ class TestPerformance:
         mock_model = Mock()
         mock_model.predict = Mock(return_value=[False])
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (mock_model, "mlflow")
 
             tasks = []
@@ -58,7 +62,7 @@ class TestPerformance:
         request.json = AsyncMock(return_value={"data": large_data})
         request.query_params = {}
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (detector.fallback, "fallback")
 
             response = await detector(request)
