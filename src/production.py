@@ -17,6 +17,7 @@ from ray.serve.metrics import Counter, Gauge, Histogram
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from .cache import Cache, ModelCache
 from .circuit_breaker import CircuitBreaker
 from .config import config
 from .fallback import ZScoreFallback
@@ -36,11 +37,11 @@ class MLflowModel(Protocol):
 class AnomalyDetectorLogic:
     """
     Lógica de detecção de anomalias (testável sem Ray Serve).
-    Implementa circuit breaker com recovery para MLflow e métricas de observabilidade.
+    Implementa circuit breaker, cache de modelos e métricas de observabilidade.
     """
 
     def __init__(self) -> None:
-        """Inicializa detector, cliente MLflow e métricas"""
+        """Inicializa detector, cache, cliente MLflow e métricas"""
         # Desabilitar retries do MLflow ANTES de qualquer operação
         os.environ["MLFLOW_HTTP_REQUEST_MAX_RETRIES"] = "0"
         os.environ["MLFLOW_HTTP_REQUEST_TIMEOUT"] = "2"
@@ -48,6 +49,11 @@ class AnomalyDetectorLogic:
         mlflow.set_tracking_uri(config.mlflow_tracking_uri)
         self.client = mlflow.MlflowClient()
         self.fallback = ZScoreFallback(threshold=config.zscore_threshold)
+
+        # Cache de modelos (NOVO)
+        cache_size = int(os.environ.get("MODEL_CACHE_SIZE", "10"))
+        cache_ttl = float(os.environ.get("MODEL_CACHE_TTL", "3600"))
+        self.model_cache: Cache = ModelCache(max_size=cache_size, ttl_seconds=cache_ttl)
 
         # Circuit breaker com recovery
         cb_config = config.get_circuit_breaker_config()
@@ -74,7 +80,7 @@ class AnomalyDetectorLogic:
         if mlflow_available:
             logger.info(
                 f"✅ MLflow available at {config.mlflow_tracking_uri} - "
-                f"Models will be loaded from registry"
+                f"Models will be cached (size={cache_size}, ttl={cache_ttl}s)"
             )
         else:
             logger.warning(
@@ -88,8 +94,8 @@ class AnomalyDetectorLogic:
         logger.info(
             f"AnomalyDetector initialized - "
             f"MLflow: {config.mlflow_tracking_uri}, "
-            f"Autoscaling: {config.min_replicas}-{config.max_replicas} replicas, "
-            f"Metrics enabled"
+            f"Cache: {cache_size} models, "
+            f"Autoscaling: {config.min_replicas}-{config.max_replicas} replicas"
         )
 
     def _init_metrics(self) -> None:
@@ -130,6 +136,22 @@ class AnomalyDetectorLogic:
             tag_keys=("service",),
         )
 
+        # Métricas de cache (NOVO)
+        self.cache_hit_counter = Counter(
+            "anomaly_detector_cache_hits_total",
+            description="Total number of model cache hits",
+        )
+
+        self.cache_miss_counter = Counter(
+            "anomaly_detector_cache_misses_total",
+            description="Total number of model cache misses",
+        )
+
+        self.cache_size_gauge = Gauge(
+            "anomaly_detector_cache_size",
+            description="Current number of models in cache",
+        )
+
         logger.info("✅ Metrics initialized and registered successfully")
         logger.info(f"   - request_counter: {self.request_counter}")
         logger.info(f"   - inference_latency: {self.inference_latency}")
@@ -138,14 +160,20 @@ class AnomalyDetectorLogic:
         logger.info(f"   - circuit_breaker_failures: {self.circuit_breaker_failures}")
 
     def _update_circuit_breaker_metrics(self) -> None:
-        """Atualiza métricas do circuit breaker"""
+        """Atualiza métricas do circuit breaker e cache"""
+        # Circuit breaker
         state_map = {"closed": 0, "open": 1, "half_open": 2}
         state_value = state_map.get(self.circuit_breaker.state.value, -1)
         self.circuit_breaker_state.set(state_value, tags={"service": "mlflow"})
 
+        # Cache
+        cache_stats = self.model_cache.get_stats()
+        self.cache_size_gauge.set(cache_stats["size"])
+
         logger.debug(
-            f"Circuit breaker metrics updated: state={self.circuit_breaker.state.value} "
-            f"(value={state_value})"
+            f"Metrics updated: cb_state={self.circuit_breaker.state.value}, "
+            f"cache_size={cache_stats['size']}/{cache_stats['max_size']}, "
+            f"hit_rate={cache_stats['hit_rate']}"
         )
 
     async def _metrics_update_loop(self) -> None:
@@ -225,8 +253,18 @@ class AnomalyDetectorLogic:
         Circuit breaker gerencia disponibilidade e recovery.
         """
         version = version or config.model_default_version
+        cache_key = f"{series_id}:{version}"
 
-        # Circuit breaker verifica se deve tentar
+        # 1. Tenta buscar no cache primeiro
+        cached_model = self.model_cache.get(cache_key)
+        if cached_model is not None:
+            self.cache_hit_counter.inc()
+            logger.debug(f"✓ Model {cache_key} loaded from cache")
+            return cached_model, "mlflow"
+
+        self.cache_miss_counter.inc()
+
+        # 2. Circuit breaker verifica se deve tentar MLflow
         if not self.circuit_breaker.should_attempt():
             logger.debug(
                 f"Circuit breaker {self.circuit_breaker.state.value}: "
@@ -235,11 +273,21 @@ class AnomalyDetectorLogic:
             self._update_circuit_breaker_metrics()
             return self.fallback, "fallback"
 
+        # 3. Carrega do MLflow e adiciona ao cache
         try:
             model_name = f"{config.model_prefix}{series_id}"
             model_uri = f"models:/{model_name}/{version}"
 
+            logger.info(f"Loading model {model_name}:{version} from MLflow...")
+            load_start = time.time()
+
             model = mlflow.pyfunc.load_model(model_uri)
+
+            load_time = time.time() - load_start
+            logger.info(f"✓ Model loaded in {load_time:.2f}s, adding to cache")
+
+            # Adiciona ao cache
+            self.model_cache.put(cache_key, model)
 
             # Sucesso - registra no circuit breaker
             self.circuit_breaker.record_success()
@@ -285,6 +333,8 @@ class AnomalyDetectorLogic:
 
             # Incluir status detalhado do circuit breaker
             cb_status = self.circuit_breaker.get_status()
+            cache_stats = self.model_cache.get_stats()
+
             health_status = {
                 "status": "healthy",
                 "mlflow_available": self.circuit_breaker.is_available,
@@ -292,9 +342,22 @@ class AnomalyDetectorLogic:
                     "state": cb_status["state"],
                     "failure_count": cb_status["failure_count"],
                 },
+                "model_cache": {
+                    "size": cache_stats["size"],
+                    "max_size": cache_stats["max_size"],
+                    "hit_rate": cache_stats["hit_rate"],
+                },
                 "timestamp": datetime.now(UTC).isoformat(),
             }
             return JSONResponse(health_status)
+
+        # Cache stats endpoint (NOVO)
+        if path in ["/cache", "/-/cache"]:
+            if method != "GET":
+                return JSONResponse(
+                    status_code=405, content={"error": "Method not allowed, use GET"}
+                )
+            return JSONResponse(self.model_cache.get_stats())
 
         # Metrics endpoint (GET only)
         if path in ["/metrics", "/-/metrics"]:
@@ -308,25 +371,36 @@ class AnomalyDetectorLogic:
                     "hint": "Access metrics at http://localhost:8080 (Ray metrics port)",
                     "available_metrics": [
                         "anomaly_detector_requests_total",
-                        "anomaly_detector_inference_latency_ms (histogram with p50, p95, p99)",
+                        "anomaly_detector_inference_latency_ms",
                         "anomaly_detector_anomalies_total",
-                        "anomaly_detector_circuit_breaker_state (0=closed, 1=open, 2=half_open)",
+                        "anomaly_detector_circuit_breaker_state",
                         "anomaly_detector_circuit_breaker_failures_total",
+                        "anomaly_detector_cache_hits_total",
+                        "anomaly_detector_cache_misses_total",
+                        "anomaly_detector_cache_size",
                     ],
                 }
             )
 
-        # Root endpoint - API documentation (GET only)
+        # Root endpoint
         if path == "/":
             if method == "GET":
+                cache_stats = self.model_cache.get_stats()
                 return JSONResponse(
                     {
                         "service": "Ray Serve Anomaly Detector",
-                        "version": "1.0.0",
+                        "version": "1.1.0",
                         "mlflow_available": self.circuit_breaker.is_available,
                         "circuit_breaker_state": self.circuit_breaker.state.value,
+                        "cache": {
+                            "enabled": True,
+                            "size": cache_stats["size"],
+                            "max_size": cache_stats["max_size"],
+                            "hit_rate": cache_stats["hit_rate"],
+                        },
                         "endpoints": {
                             "health": "GET /-/healthz",
+                            "cache_stats": "GET /-/cache",
                             "metrics": "GET /metrics",
                             "predict_single": "POST /predict/{series_id}",
                             "predict_batch": "POST /predict/{series_id}/batch",
@@ -414,7 +488,7 @@ class AnomalyDetectorLogic:
 
             version = request.query_params.get("version", config.model_default_version)
 
-            # Load model (circuit breaker aplicado aqui)
+            # Load model (com cache)
             model, model_source = self.load_model(series_id, version)
 
             # Medir tempo de inferência
@@ -433,7 +507,6 @@ class AnomalyDetectorLogic:
                 )
                 model_version = version
 
-            # Calcular latência de inferência em ms
             inference_latency_ms = (time.time() - inference_start) * 1000
 
             # Registrar métricas
@@ -505,7 +578,7 @@ class AnomalyDetectorLogic:
             )
 
     async def _predict_batch(self, request: Request) -> JSONResponse:
-        """Predição em batch para múltiplos pontos com métricas."""
+        """Predição em batch para múltiplos pontos."""
         start_time = time.time()
         path = request.url.path
         parts = [p for p in path.split("/") if p]
@@ -574,7 +647,7 @@ class AnomalyDetectorLogic:
 
             version = request.query_params.get("version", config.model_default_version)
 
-            # Load model (circuit breaker aplicado aqui)
+            # Load model (com cache - carrega uma vez só)
             model, model_source = self.load_model(series_id, version)
 
             results = []
