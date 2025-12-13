@@ -101,7 +101,7 @@ class TestBatchPrediction:
         request.query_params = QueryParams()
 
         mock_model = Mock()
-        mock_model.predict = Mock(side_effect=[[False], [True], [False]])
+        mock_model.predict = Mock(return_value=[[False], [True], [False]])
 
         with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (mock_model, "mlflow")
@@ -112,11 +112,15 @@ class TestBatchPrediction:
             body = json.loads(response.body)
             assert body["series_id"] == "series_001"
             assert body["total_points"] == 3
+            assert body["total_anomalies"] == 1
             assert len(body["results"]) == 3
-            assert body["results"][1]["anomaly"] is True
 
-            # Verify model was called 3 times
-            assert mock_model.predict.call_count == 3
+            # Check predictions
+            assert body["results"][0]["anomaly"] is False
+            assert body["results"][1]["anomaly"] is True
+            assert body["results"][2]["anomaly"] is False
+
+            mock_model.predict.assert_called_once_with([[100.0], [200.0], [150.0]])
 
     @pytest.mark.asyncio
     async def test_batch_with_fallback(self, detector):
@@ -144,6 +148,10 @@ class TestBatchPrediction:
             assert body["model_source"] == "fallback"
             assert body["model_version"] == "fallback"
             assert body["total_points"] == 2
+            assert len(body["results"]) == 2
+
+            assert "anomaly" in body["results"][0]
+            assert "anomaly" in body["results"][1]
 
     @pytest.mark.asyncio
     async def test_batch_with_invalid_points(self, detector):
@@ -179,7 +187,7 @@ class TestBatchPrediction:
 
     @pytest.mark.asyncio
     async def test_batch_mixed_valid_invalid(self, detector):
-        """Testa batch com mix de pontos válidos e inválidos"""
+        """Testa batch com mix de pontos válidos e inválidos."""
         request = Mock()
         request.url.path = "/predict/series_001/batch"
         request.method = "POST"
@@ -197,7 +205,7 @@ class TestBatchPrediction:
         request.query_params = QueryParams()
 
         mock_model = Mock()
-        mock_model.predict = Mock(side_effect=[[False], [True], [False]])
+        mock_model.predict = Mock(return_value=[[False], [True], [False]])
 
         with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (mock_model, "mlflow")
@@ -207,16 +215,22 @@ class TestBatchPrediction:
 
             body = json.loads(response.body)
             assert body["total_points"] == 5
+            assert body["total_anomalies"] == 1
             assert len(body["results"]) == 5
 
             assert "anomaly" in body["results"][0]
+            assert body["results"][0]["anomaly"] is False
+
             assert "anomaly" in body["results"][2]
+            assert body["results"][2]["anomaly"] is True
+
             assert "anomaly" in body["results"][4]
+            assert body["results"][4]["anomaly"] is False
 
             assert "error" in body["results"][1]
             assert "error" in body["results"][3]
 
-            assert mock_model.predict.call_count == 3
+            mock_model.predict.assert_called_once_with([[100.0], [150.0], [175.0]])
 
     @pytest.mark.asyncio
     async def test_batch_with_custom_version(self, detector):
@@ -232,7 +246,7 @@ class TestBatchPrediction:
         request.query_params = QueryParams({"version": "Staging"})
 
         mock_model = Mock()
-        mock_model.predict = Mock(return_value=[False])
+        mock_model.predict = Mock(return_value=[[False]])
 
         with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (mock_model, "mlflow")
@@ -243,6 +257,8 @@ class TestBatchPrediction:
             body = json.loads(response.body)
             assert body["model_version"] == "Staging"
             mock_load.assert_called_once_with("series_001", "Staging")
+
+            mock_model.predict.assert_called_once_with([[100.0]])
 
     @pytest.mark.asyncio
     async def test_batch_response_structure(self, detector):
@@ -272,10 +288,90 @@ class TestBatchPrediction:
             assert "model_version" in body
             assert "model_source" in body
             assert "total_points" in body
+            assert "total_anomalies" in body
+            assert "total_latency_ms" in body
             assert "results" in body
             assert "processed_at" in body
 
+            assert len(body["results"]) == 2
             for result in body["results"]:
                 assert "timestamp" in result
                 assert "value" in result
                 assert "anomaly" in result
+                assert isinstance(result["anomaly"], bool)
+
+    @pytest.mark.asyncio
+    async def test_batch_all_invalid_points(self, detector):
+        """Testa batch onde todos os pontos são inválidos"""
+        request = Mock()
+        request.url.path = "/predict/series_001/batch"
+        request.method = "POST"
+        request.json = AsyncMock(
+            return_value={
+                "data": [
+                    {"timestamp": "2024-01-01T00:00:00Z"},
+                    {"value": 150.0},
+                    {},
+                ]
+            }
+        )
+        request.query_params = QueryParams()
+
+        mock_model = Mock()
+        mock_model.predict = Mock(return_value=[])
+
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
+            mock_load.return_value = (mock_model, "mlflow")
+
+            response = await detector(request)
+            assert response.status_code == 200
+
+            body = json.loads(response.body)
+            assert body["total_points"] == 3
+            assert body["total_anomalies"] == 0
+            assert len(body["results"]) == 3
+
+            # All points should have errors
+            for result in body["results"]:
+                assert "error" in result
+                assert "anomaly" not in result
+
+            mock_model.predict.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_batch_anomaly_counting(self, detector):
+        """Testa contagem correta de anomalias"""
+        request = Mock()
+        request.url.path = "/predict/series_001/batch"
+        request.method = "POST"
+        request.json = AsyncMock(
+            return_value={
+                "data": [
+                    {"timestamp": "2024-01-01T00:00:00Z", "value": 100.0},
+                    {"timestamp": "2024-01-01T01:00:00Z", "value": 200.0},
+                    {"timestamp": "2024-01-01T02:00:00Z", "value": 150.0},
+                    {"timestamp": "2024-01-01T03:00:00Z", "value": 175.0},
+                ]
+            }
+        )
+        request.query_params = QueryParams()
+
+        mock_model = Mock()
+        # 2 anomalies out of 4 predictions
+        mock_model.predict = Mock(return_value=[[True], [False], [True], [False]])
+
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
+            mock_load.return_value = (mock_model, "mlflow")
+
+            response = await detector(request)
+            assert response.status_code == 200
+
+            body = json.loads(response.body)
+            assert body["total_points"] == 4
+            assert body["total_anomalies"] == 2
+
+            # Verify which ones are anomalies
+            assert body["results"][0]["anomaly"] is True
+            assert body["results"][1]["anomaly"] is False
+            assert body["results"][2]["anomaly"] is True
+            assert body["results"][3]["anomaly"] is False

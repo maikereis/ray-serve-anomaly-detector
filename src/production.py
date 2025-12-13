@@ -417,7 +417,10 @@ class AsyncAnomalyDetectorLogic:
         return await self._predict_single(request)
 
     async def _predict_single(self, request: Request) -> JSONResponse:
-        """Single prediction handler"""
+        """
+        Single prediction handler with non-blocking inference.
+        """
+
         path = request.url.path
         series_id = path.split("/")[-1]
         endpoint = "predict_single"
@@ -484,19 +487,44 @@ class AsyncAnomalyDetectorLogic:
             if isinstance(model, ZScoreFallback):
                 anomaly = model.predict(float_value)
                 model_version = "fallback"
+
+                inference_latency_ms = (time.time() - inference_start) * 1000
+
+                logger.debug(
+                    f"Fallback prediction for {series_id}: "
+                    f"value={float_value:.2f}, anomaly={anomaly}, "
+                    f"latency={inference_latency_ms:.2f}ms"
+                )
+
             else:
                 mlmodel: MLflowModel = model
-                prediction = mlmodel.predict([[float_value]])
+                loop = asyncio.get_running_loop()
+
+                # Create a function that captures the model and value
+                # This function will be executed in a separate thread from the pool
+                def run_prediction():
+                    """
+                    Execute ML model prediction in a thread pool worker.
+                    """
+                    return mlmodel.predict([[float_value]])
+
+                prediction = await loop.run_in_executor(self._executor, run_prediction)
+
                 anomaly = (
                     bool(prediction[0])
                     if hasattr(prediction, "__getitem__")
                     else bool(prediction)
                 )
                 model_version = version
+                inference_latency_ms = (time.time() - inference_start) * 1000
 
-            inference_latency_ms = (time.time() - inference_start) * 1000
+                logger.debug(
+                    f"MLflow prediction for {series_id}: "
+                    f"value={float_value:.2f}, anomaly={anomaly}, "
+                    f"latency={inference_latency_ms:.2f}ms, "
+                    f"model_version={model_version}"
+                )
 
-            # Metrics
             self.inference_latency.observe(
                 inference_latency_ms,
                 tags={
@@ -533,7 +561,7 @@ class AsyncAnomalyDetectorLogic:
             )
 
         except Exception as e:
-            logger.error(f"Prediction error: {e}", exc_info=True)
+            logger.error(f"Prediction error for {series_id}: {e}", exc_info=True)
             self.request_counter.inc(
                 tags={
                     "endpoint": endpoint,
@@ -546,7 +574,9 @@ class AsyncAnomalyDetectorLogic:
             )
 
     async def _predict_batch(self, request: Request) -> JSONResponse:
-        """Batch prediction handler"""
+        """
+        Batch prediction handler with non-blocking inference.
+        """
         start_time = time.time()
         path = request.url.path
         parts = [p for p in path.split("/") if p]
@@ -581,7 +611,9 @@ class AsyncAnomalyDetectorLogic:
                     "model_source": "none",
                 }
             )
-            return JSONResponse(status_code=400, content={"error": "Invalid JSON"})
+            return JSONResponse(
+                status_code=400, content={"error": "Invalid JSON", "detail": str(e)}
+            )
 
         try:
             data_points = body.get("data", [])
@@ -607,50 +639,121 @@ class AsyncAnomalyDetectorLogic:
             results = []
             total_anomalies = 0
 
-            for point in data_points:
-                timestamp = point.get("timestamp")
-                value = point.get("value")
+            if isinstance(model, ZScoreFallback):
+                for point in data_points:
+                    timestamp = point.get("timestamp")
+                    value = point.get("value")
 
-                if timestamp is None or value is None:
-                    results.append(
-                        {
-                            "timestamp": timestamp,
-                            "value": value,
-                            "error": "Missing timestamp or value",
-                        }
-                    )
-                    continue
+                    if timestamp is None or value is None:
+                        results.append(
+                            {
+                                "timestamp": timestamp,
+                                "value": value,
+                                "error": "Missing timestamp or value",
+                            }
+                        )
+                        continue
 
-                inference_start = time.time()
-
-                if isinstance(model, ZScoreFallback):
+                    inference_start = time.time()
                     anomaly = model.predict(float(value))
-                else:
-                    mlmodel: MLflowModel = model
-                    prediction = mlmodel.predict([[float(value)]])
-                    anomaly = (
-                        bool(prediction[0])
-                        if hasattr(prediction, "__getitem__")
-                        else bool(prediction)
+                    inference_latency_ms = (time.time() - inference_start) * 1000
+
+                    self.inference_latency.observe(
+                        inference_latency_ms,
+                        tags={
+                            "series_id": series_id,
+                            "model_source": model_source,
+                            "endpoint": endpoint,
+                        },
                     )
 
-                inference_latency_ms = (time.time() - inference_start) * 1000
+                    if anomaly:
+                        total_anomalies += 1
 
-                self.inference_latency.observe(
-                    inference_latency_ms,
-                    tags={
-                        "series_id": series_id,
-                        "model_source": model_source,
-                        "endpoint": endpoint,
-                    },
-                )
+                    results.append(
+                        {"timestamp": timestamp, "value": value, "anomaly": anomaly}
+                    )
 
-                if anomaly:
-                    total_anomalies += 1
+            else:
+                mlmodel: MLflowModel = model
+                valid_indices = []
+                valid_values = []
 
-                results.append(
-                    {"timestamp": timestamp, "value": value, "anomaly": anomaly}
-                )
+                for i, point in enumerate(data_points):
+                    timestamp = point.get("timestamp")
+                    value = point.get("value")
+
+                    if timestamp is not None and value is not None:
+                        try:
+                            float_value = float(value)
+                            valid_indices.append(i)
+                            valid_values.append([float_value])
+                        except (TypeError, ValueError):
+                            pass
+
+                predictions = []
+                if valid_values:
+                    inference_start = time.time()
+                    loop = asyncio.get_running_loop()
+
+                    def run_batch_prediction():
+                        """
+                        Runs in a separate thread to avoid blocking the event loop.
+                        """
+                        return mlmodel.predict(valid_values)
+
+                    predictions = await loop.run_in_executor(
+                        self._executor, run_batch_prediction
+                    )
+
+                    inference_latency_ms = (time.time() - inference_start) * 1000
+
+                    logger.debug(
+                        f"Batch prediction for {series_id}: {len(valid_values)} points "
+                        f"in {inference_latency_ms:.1f}ms "
+                        f"({inference_latency_ms / len(valid_values):.1f}ms per point)"
+                    )
+
+                    avg_latency_per_point = inference_latency_ms / len(valid_values)
+                    for _ in valid_values:
+                        self.inference_latency.observe(
+                            avg_latency_per_point,
+                            tags={
+                                "series_id": series_id,
+                                "model_source": model_source,
+                                "endpoint": endpoint,
+                            },
+                        )
+
+                prediction_map = {}
+                for idx, pred in zip(valid_indices, predictions, strict=True):
+                    anomaly = (
+                        bool(pred[0]) if hasattr(pred, "__getitem__") else bool(pred)
+                    )
+                    prediction_map[idx] = anomaly
+                    if anomaly:
+                        total_anomalies += 1
+
+                for i, point in enumerate(data_points):
+                    timestamp = point.get("timestamp")
+                    value = point.get("value")
+
+                    if i in prediction_map:
+                        results.append(
+                            {
+                                "timestamp": timestamp,
+                                "value": value,
+                                "anomaly": prediction_map[i],
+                            }
+                        )
+                    else:
+                        results.append(
+                            {
+                                "timestamp": timestamp,
+                                "value": value,
+                                "error": "Missing or invalid timestamp/value",
+                            }
+                        )
 
             if total_anomalies > 0:
                 for _ in range(total_anomalies):
@@ -684,7 +787,7 @@ class AsyncAnomalyDetectorLogic:
             )
 
         except Exception as e:
-            logger.error(f"Batch error: {e}", exc_info=True)
+            logger.error(f"Batch prediction error: {e}", exc_info=True)
             self.request_counter.inc(
                 tags={
                     "endpoint": endpoint,
@@ -692,7 +795,9 @@ class AsyncAnomalyDetectorLogic:
                     "model_source": model_source,
                 }
             )
-            return JSONResponse(status_code=500, content={"error": "Internal error"})
+            return JSONResponse(
+                status_code=500, content={"error": "Internal error", "detail": str(e)}
+            )
 
 
 @serve.deployment(
