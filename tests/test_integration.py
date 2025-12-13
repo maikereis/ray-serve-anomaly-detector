@@ -82,14 +82,17 @@ class TestIntegration:
     @pytest.mark.asyncio
     async def test_model_loading_fallback_chain(self, detector):
         """Test that MLflow failure correctly falls back"""
-        with patch("src.production.mlflow.pyfunc.load_model") as mock_load:
-            mock_load.side_effect = Exception("MLflow unavailable")
+        # Patch the actual MLflow load function at the module level
+        with patch("mlflow.pyfunc.load_model") as mock_mlflow_load:
+            mock_mlflow_load.side_effect = Exception("MLflow unavailable")
 
-            model, source = detector.load_model("series_001", "Production")
+            # Call load_model (it's async, so use await)
+            model, source = await detector.load_model("series_001", "Production")
 
             assert source == "fallback"
             assert model == detector.fallback
 
+            # Now test that predictions work with fallback
             request = Mock()
             request.url.path = "/predict/series_001"
             request.method = "POST"
@@ -100,3 +103,6 @@ class TestIntegration:
 
             response = await detector(request)
             assert response.status_code == 200
+            
+            body = json.loads(response.body)
+            assert body["model_source"] == "fallback"

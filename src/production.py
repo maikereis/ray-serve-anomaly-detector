@@ -377,6 +377,7 @@ class AsyncAnomalyDetectorLogic:
                     {
                         "service": "Async Ray Serve Anomaly Detector",
                         "version": "2.0.0-async",
+                        "status": "ready",
                         "mlflow_available": self.circuit_breaker.is_available,
                         "circuit_breaker_state": self.circuit_breaker.state.value,
                         "cache": {
@@ -399,7 +400,11 @@ class AsyncAnomalyDetectorLogic:
         # Predictions require POST
         if method != "POST":
             return JSONResponse(
-                status_code=405, content={"error": "Use POST for predictions"}
+                status_code=405,
+                content={
+                    "error": "Method not allowed",
+                    "hint": "Use POST for predictions",
+                },
             )
 
         # Route to batch or single
@@ -445,6 +450,25 @@ class AsyncAnomalyDetectorLogic:
                     status_code=400, content={"error": "Missing required fields"}
                 )
 
+            # Validate value type
+            try:
+                float_value = float(value)
+            except (TypeError, ValueError) as e:
+                self.request_counter.inc(
+                    tags={
+                        "endpoint": endpoint,
+                        "status": "validation_error",
+                        "model_source": "none",
+                    }
+                )
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "Invalid value type",
+                        "detail": "Value must be numeric",
+                    },
+                )
+
             version = request.query_params.get("version", config.model_default_version)
 
             # Load model (ASYNC)
@@ -454,11 +478,11 @@ class AsyncAnomalyDetectorLogic:
             inference_start = time.time()
 
             if isinstance(model, ZScoreFallback):
-                anomaly = model.predict(float(value))
+                anomaly = model.predict(float_value)
                 model_version = "fallback"
             else:
                 mlmodel: MLflowModel = model
-                prediction = mlmodel.predict([[float(value)]])
+                prediction = mlmodel.predict([[float_value]])
                 anomaly = (
                     bool(prediction[0])
                     if hasattr(prediction, "__getitem__")

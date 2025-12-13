@@ -3,6 +3,7 @@ Tests para AsyncCircuitBreaker
 """
 
 import asyncio
+import time
 
 import pytest
 
@@ -226,15 +227,17 @@ class TestCircuitBreakerShouldAttempt:
         cb = AsyncCircuitBreaker(retry_interval=10.0)
         async with cb._lock:
             cb._state = CircuitState.OPEN
-            cb._last_failure_time = asyncio.get_event_loop().time()
+            cb._last_failure_time = time.time()  # Use time.time() not asyncio
 
+        # Need to wait a tiny bit to ensure time has passed
+        await asyncio.sleep(0.001)
+        
         assert await cb.should_attempt() is False
 
     @pytest.mark.asyncio
     async def test_should_attempt_when_open_after_interval(self):
         """OPEN permite após retry_interval e vai para HALF_OPEN"""
         cb = AsyncCircuitBreaker(retry_interval=0.01)
-        import time
 
         async with cb._lock:
             cb._state = CircuitState.OPEN
