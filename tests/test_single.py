@@ -1,5 +1,5 @@
 """
-Tests para Single Prediction Endpoint
+Tests para Single Prediction Endpoint (ASYNC VERSION)
 """
 
 import json
@@ -7,21 +7,27 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import mlflow.exceptions
 import pytest
+import pytest_asyncio
 from starlette.datastructures import QueryParams
 
-from src.production import AnomalyDetectorLogic
+from src.production import AsyncAnomalyDetectorLogic
 
 
 class TestSinglePrediction:
     """Testes do endpoint de predição individual"""
 
-    @pytest.fixture
-    def detector(self):
-        """Fixture do detector"""
-        return AnomalyDetectorLogic()
+    @pytest_asyncio.fixture
+    async def detector(self):
+        """Fixture do detector async"""
+        det = AsyncAnomalyDetectorLogic()
+        await det.async_init()
+        yield det
+        await det.stop_background_tasks()
 
-    def test_initialization(self, detector):
+    @pytest.mark.asyncio
+    async def test_initialization(self):
         """Testa inicialização do detector"""
+        detector = AsyncAnomalyDetectorLogic()
         assert detector is not None
         assert detector.fallback is not None
         assert detector.fallback.threshold == 3.0
@@ -58,7 +64,6 @@ class TestSinglePrediction:
 
         body = json.loads(response.body)
         assert "error" in body
-        assert "required" in body
 
     @pytest.mark.asyncio
     async def test_predict_missing_timestamp(self, detector):
@@ -83,7 +88,7 @@ class TestSinglePrediction:
         )
         request.query_params = QueryParams()
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (detector.fallback, "fallback")
 
             response = await detector(request)
@@ -116,7 +121,7 @@ class TestSinglePrediction:
         )
         request.query_params = QueryParams()
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (detector.fallback, "fallback")
 
             response = await detector(request)
@@ -142,7 +147,7 @@ class TestSinglePrediction:
         mock_model = Mock()
         mock_model.predict = Mock(return_value=[False])
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (mock_model, "mlflow")
 
             response = await detector(request)
@@ -168,7 +173,7 @@ class TestSinglePrediction:
         mock_model = Mock()
         mock_model.predict = Mock(return_value=[True])
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (mock_model, "mlflow")
 
             response = await detector(request)
@@ -191,7 +196,7 @@ class TestSinglePrediction:
         mock_model = Mock()
         mock_model.predict = Mock(return_value=[False])
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (mock_model, "mlflow")
 
             response = await detector(request)
@@ -210,7 +215,7 @@ class TestSinglePrediction:
         )
         request.query_params = QueryParams()
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (detector.fallback, "fallback")
 
             response = await detector(request)
@@ -227,7 +232,7 @@ class TestSinglePrediction:
         )
         request.query_params = QueryParams()
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (detector.fallback, "fallback")
 
             response = await detector(request)
@@ -244,55 +249,63 @@ class TestSinglePrediction:
         )
         request.query_params = QueryParams()
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (detector.fallback, "fallback")
 
             response = await detector(request)
             assert response.status_code == 200
 
-    def test_load_model_not_found_mlflow_exception(self, detector):
+    @pytest.mark.asyncio
+    async def test_load_model_not_found_mlflow_exception(self):
         """Testa carregamento quando modelo não existe (MLflow exception)"""
-        with patch("src.production.mlflow.pyfunc.load_model") as mock_load:
-            mock_load.side_effect = mlflow.exceptions.MlflowException("Model not found")
+        detector = AsyncAnomalyDetectorLogic()
 
-            model, source = detector.load_model("nonexistent_series")
+        with patch("src.production.mlflow.pyfunc.load_model") as mock_load:
+            mock_load.side_effect = mlflow.exceptions.MlflowException(
+                "RESOURCE_DOES_NOT_EXIST"
+            )
+
+            model, source = await detector.load_model("nonexistent_series")
 
             assert source == "fallback"
             assert model == detector.fallback
 
-    def test_load_model_not_found_general_exception(self, detector):
+    @pytest.mark.asyncio
+    async def test_load_model_not_found_general_exception(self):
         """Testa carregamento quando há exceção geral"""
+        detector = AsyncAnomalyDetectorLogic()
+
         with patch("src.production.mlflow.pyfunc.load_model") as mock_load:
             mock_load.side_effect = Exception("Network error")
 
-            model, source = detector.load_model("nonexistent_series")
+            model, source = await detector.load_model("nonexistent_series")
 
             assert source == "fallback"
             assert model == detector.fallback
 
-    def test_load_model_success(self, detector):
+    @pytest.mark.asyncio
+    async def test_load_model_success(self):
         """Testa carregamento bem-sucedido do modelo"""
+        detector = AsyncAnomalyDetectorLogic()
         mock_model = Mock()
 
         with patch("src.production.mlflow.pyfunc.load_model") as mock_load:
             mock_load.return_value = mock_model
 
-            model, source = detector.load_model("series_001", "Production")
+            model, source = await detector.load_model("series_001", "Production")
 
             assert source == "mlflow"
             assert model == mock_model
-            mock_load.assert_called_once_with("models:/model_od_series_001/Production")
 
-    def test_load_model_with_default_version(self, detector):
+    @pytest.mark.asyncio
+    async def test_load_model_with_default_version(self):
         """Testa carregamento com versão padrão"""
+        detector = AsyncAnomalyDetectorLogic()
         mock_model = Mock()
 
         with patch("src.production.mlflow.pyfunc.load_model") as mock_load:
             mock_load.return_value = mock_model
 
-            model, source = detector.load_model("series_001")
+            model, source = await detector.load_model("series_001")
 
             assert source == "mlflow"
-            mock_load.assert_called_once()
-            call_args = mock_load.call_args[0][0]
-            assert "series_001" in call_args

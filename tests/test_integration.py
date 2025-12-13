@@ -6,16 +6,20 @@ import json
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+import pytest_asyncio
 
-from src.production import AnomalyDetectorLogic
+from src.production import AsyncAnomalyDetectorLogic
 
 
 class TestIntegration:
     """End-to-end integration tests"""
 
-    @pytest.fixture
-    def detector(self):
-        return AnomalyDetectorLogic()
+    @pytest_asyncio.fixture
+    async def detector(self):
+        det = AsyncAnomalyDetectorLogic()
+        await det.async_init()
+        yield det
+        await det.stop_background_tasks()
 
     @pytest.mark.asyncio
     async def test_full_prediction_workflow_mlflow(self, detector):
@@ -24,7 +28,7 @@ class TestIntegration:
         mock_model = Mock()
         mock_model.predict = Mock(return_value=[True])
 
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (mock_model, "mlflow")
 
             # Single prediction
@@ -51,7 +55,7 @@ class TestIntegration:
     @pytest.mark.asyncio
     async def test_full_prediction_workflow_fallback(self, detector):
         """Test complete workflow with fallback"""
-        with patch.object(detector, "load_model") as mock_load:
+        with patch.object(detector, "load_model", new_callable=AsyncMock) as mock_load:
             mock_load.return_value = (detector.fallback, "fallback")
 
             detector.fallback.update_stats({"mean": 100.0, "std": 10.0})
