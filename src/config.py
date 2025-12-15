@@ -35,14 +35,14 @@ class Config(BaseSettings):
     zscore_threshold: float = 3.0
 
     # Autoscaling
-    min_replicas: int = 4  # It starts with 2 replicas.
-    max_replicas: int = 20
-    target_ongoing_requests: int = 1  # Scale when > 2 req/replica
-    max_ongoing_requests: int = 1
+    min_replicas: int = 4
+    max_replicas: int = 10
+    target_ongoing_requests: int = 25  # Scale when >25 req/replica
+    max_ongoing_requests: int = 50  # Max 50 concurrent per replica
 
     autoscaling_upscale_delay_s: float = 5.0  # React quickly to load increases
-    autoscaling_downscale_delay_s: float = 120.0  # Be conservative about scaling down
-    autoscaling_smoothing_factor: float = 0.5  # React faster to changes
+    autoscaling_downscale_delay_s: float = 300.0  # Be conservative about scaling down
+    autoscaling_upscaling_factor: float = 1.2  # React faster to changes
 
     # Circuit Breaker
     circuit_breaker_retry_interval: float = 30.0  # Seconds between attempts when OPEN
@@ -51,8 +51,8 @@ class Config(BaseSettings):
     circuit_breaker_failure_threshold: int = 3  # Consecutive failures to open
 
     # Model Cache
-    model_cache_size: int = 10  # Number of cached models
-    model_cache_ttl: float = 3600.0  # TTL in seconds (1 hour)
+    model_cache_size: int = 50  # Number of cached models
+    model_cache_ttl: float = 7200.0  # TTL in seconds (2 hours)
 
     def get_autoscaling_config(self) -> dict[str, Any]:
         """Returns autoscaling configuration with advanced parameters."""
@@ -63,7 +63,7 @@ class Config(BaseSettings):
             "max_ongoing_requests": self.max_ongoing_requests,
             "upscale_delay_s": self.autoscaling_upscale_delay_s,
             "downscale_delay_s": self.autoscaling_downscale_delay_s,
-            "smoothing_factor": self.autoscaling_smoothing_factor,
+            "upscaling_factor": self.autoscaling_upscaling_factor,
         }
 
     ray_serve_queue_length_response_deadline_s: float = 0.05

@@ -19,12 +19,12 @@ class TestConfig:
         assert config.model_default_version == "Production"
         assert config.zscore_threshold == 3.0
         assert config.min_replicas == 4
-        assert config.max_replicas == 20
-        assert config.target_ongoing_requests == 1
-        assert config.max_ongoing_requests == 1
+        assert config.max_replicas == 10
+        assert config.target_ongoing_requests == 25
+        assert config.max_ongoing_requests == 50
         assert config.autoscaling_upscale_delay_s == 5.0
-        assert config.autoscaling_downscale_delay_s == 120.0
-        assert config.autoscaling_smoothing_factor == 0.5
+        assert config.autoscaling_downscale_delay_s == 300.0
+        assert config.autoscaling_upscaling_factor == 1.2
 
     def test_circuit_breaker_defaults(self):
         """Test circuit breaker default values"""
@@ -81,8 +81,8 @@ class TestConfig:
         assert "max_replicas" in autoscaling
         assert "target_ongoing_requests" in autoscaling
         assert autoscaling["min_replicas"] == 4
-        assert autoscaling["max_replicas"] == 20
-        assert autoscaling["target_ongoing_requests"] == 1
+        assert autoscaling["max_replicas"] == 10
+        assert autoscaling["target_ongoing_requests"] == 25
 
     def test_autoscaling_config_custom_values(self, monkeypatch):
         """Test autoscaling with custom environment values"""
